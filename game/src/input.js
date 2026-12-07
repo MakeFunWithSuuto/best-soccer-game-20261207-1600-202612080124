@@ -1,53 +1,172 @@
-// Keyboard and pointer input. Held keys give a steering direction; one-shot presses (start or
-// restart, pause) are queued as bit flags and taken once by the loop, so a press between two
-// frames is never lost and never counted twice.
+// Unified keyboard + mouse controller: movement, mouse-aimed pass/rising shot, pressing trap, and 2P versus.
+import { CANVAS_HEIGHT, CANVAS_WIDTH } from './config.js';
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+export function createInputController(canvas, callbacks) {
+  const keys = new Set();
+  const state = {
+    mouseX: CANVAS_WIDTH * 0.65,
+    mouseY: CANVAS_HEIGHT * 0.5,
+    mouseActive: false,
+    leftDown: false,
+    leftHoldSec: 0,
+    rightDown: false,
+    shotKeyDown: false,
+    shotKeyHoldSec: 0,
+    passQueued: false,
+    throughQueued: false,
+    tackleQueued: false,
+    switchQueued: false,
+    shotReleasePower: null, // 0..1 when released
+    // Optional Player 2 controls in local 2P versus mode (Arrows + Enter/Numpad)
+    p2PassQueued: false,
+    p2ShotQueued: false,
+  };
 
-const LEFT = new Set(['ArrowLeft', 'KeyA']);
-const RIGHT = new Set(['ArrowRight', 'KeyD']);
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
+  function updateMouseCoords(evt) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    state.mouseX = ((evt.clientX - rect.left) / rect.width) * CANVAS_WIDTH;
+    state.mouseY = ((evt.clientY - rect.top) / rect.height) * CANVAS_HEIGHT;
+    state.mouseActive = true;
+  }
 
-export function createInput(target) {
-  let left = false;
-  let right = false;
-  let actions = 0;
-
-  window.addEventListener('keydown', (event) => {
-    if (LEFT.has(event.code)) left = true;
-    else if (RIGHT.has(event.code)) right = true;
-    else if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else return;
-    event.preventDefault();
+  window.addEventListener('keydown', (evt) => {
+    const code = evt.code;
+    if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) {
+      evt.preventDefault();
+    }
+    if (!keys.has(code)) {
+      if (code === 'KeyQ' || code === 'Tab') {
+        evt.preventDefault();
+        state.switchQueued = true;
+      }
+      if (code === 'KeyJ' || code === 'KeyZ') state.passQueued = true;
+      if (code === 'KeyE') state.throughQueued = true;
+      if (code === 'KeyK' || code === 'KeyX' || code === 'Space') {
+        state.shotKeyDown = true;
+        state.shotKeyHoldSec = 0;
+        state.tackleQueued = true;
+      }
+      if (code === 'Digit1') callbacks.onShapeChange?.('high_press');
+      if (code === 'Digit2') callbacks.onShapeChange?.('balanced');
+      if (code === 'Digit3') callbacks.onShapeChange?.('low_block');
+      if (code === 'KeyP' || code === 'Escape') callbacks.onTogglePause?.();
+      if (code === 'KeyR') callbacks.onReplay?.();
+      if (code === 'KeyM') callbacks.onToggleMute?.();
+      if (code === 'Enter') state.p2PassQueued = true;
+      if (code === 'ShiftRight' || code === 'Slash') state.p2ShotQueued = true;
+    }
+    keys.add(code);
   });
-  window.addEventListener('keyup', (event) => {
-    if (LEFT.has(event.code)) left = false;
-    else if (RIGHT.has(event.code)) right = false;
+
+  window.addEventListener('keyup', (evt) => {
+    const code = evt.code;
+    keys.delete(code);
+    if (code === 'KeyK' || code === 'KeyX' || code === 'Space') {
+      if (state.shotKeyDown) {
+        const power = Math.min(1, state.shotKeyHoldSec / 0.72);
+        if (state.shotKeyHoldSec < 0.14) {
+          state.passQueued = true;
+        } else {
+          state.shotReleasePower = Math.max(0.22, power);
+        }
+      }
+      state.shotKeyDown = false;
+      state.shotKeyHoldSec = 0;
+    }
   });
-  // A key released while the tab is hidden never sends keyup: let go of everything on blur.
-  window.addEventListener('blur', () => {
-    left = false;
-    right = false;
+
+  canvas.addEventListener('mousemove', updateMouseCoords);
+  canvas.addEventListener('contextmenu', (evt) => evt.preventDefault());
+
+  canvas.addEventListener('mousedown', (evt) => {
+    updateMouseCoords(evt);
+    if (evt.button === 0) {
+      state.leftDown = true;
+      state.leftHoldSec = 0;
+      state.tackleQueued = true;
+    } else if (evt.button === 2) {
+      state.rightDown = true;
+      state.throughQueued = true;
+    }
   });
-  target.addEventListener('pointerdown', () => {
-    actions |= ACTION_CONFIRM;
+
+  window.addEventListener('mouseup', (evt) => {
+    if (evt.button === 0 && state.leftDown) {
+      if (state.leftHoldSec < 0.16) {
+        state.passQueued = true;
+      } else {
+        state.shotReleasePower = Math.min(1, Math.max(0.24, state.leftHoldSec / 0.72));
+      }
+      state.leftDown = false;
+      state.leftHoldSec = 0;
+    } else if (evt.button === 2) {
+      state.rightDown = false;
+    }
   });
 
   return {
-    /** -1 for left, 1 for right, 0 for neither or both. */
-    direction() {
-      return (right ? 1 : 0) - (left ? 1 : 0);
+    state,
+    step(dt) {
+      if (state.leftDown) state.leftHoldSec = Math.min(0.9, state.leftHoldSec + dt);
+      if (state.shotKeyDown) state.shotKeyHoldSec = Math.min(0.9, state.shotKeyHoldSec + dt);
     },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
+    getMoveVector(versusMode) {
+      let mx = 0;
+      let my = 0;
+      if (keys.has('KeyA') || (!versusMode && keys.has('ArrowLeft'))) mx -= 1;
+      if (keys.has('KeyD') || (!versusMode && keys.has('ArrowRight'))) mx += 1;
+      if (keys.has('KeyW') || (!versusMode && keys.has('ArrowUp'))) my -= 1;
+      if (keys.has('KeyS') || (!versusMode && keys.has('ArrowDown'))) my += 1;
+      const len = Math.hypot(mx, my);
+      if (len > 0) {
+        mx /= len;
+        my /= len;
+      }
+      return {
+        x: mx,
+        y: my,
+        sprint: keys.has('ShiftLeft') || (!versusMode && keys.has('ShiftRight')),
+        press: state.rightDown || keys.has('KeyF') || keys.has('Space'),
+      };
+    },
+    getP2MoveVector() {
+      let mx = 0;
+      let my = 0;
+      if (keys.has('ArrowLeft')) mx -= 1;
+      if (keys.has('ArrowRight')) mx += 1;
+      if (keys.has('ArrowUp')) my -= 1;
+      if (keys.has('ArrowDown')) my += 1;
+      const len = Math.hypot(mx, my);
+      if (len > 0) {
+        mx /= len;
+        my /= len;
+      }
+      return { x: mx, y: my, sprint: keys.has('ControlRight') };
+    },
+    getChargeFraction() {
+      const hold = Math.max(state.leftDown ? state.leftHoldSec : 0, state.shotKeyDown ? state.shotKeyHoldSec : 0);
+      if (hold < 0.12) return 0;
+      return Math.min(1, hold / 0.72);
+    },
+    consumeQueuedActions() {
+      const actions = {
+        pass: state.passQueued,
+        through: state.throughQueued,
+        tackle: state.tackleQueued,
+        switchPlayer: state.switchQueued,
+        shotPower: state.shotReleasePower,
+        p2Pass: state.p2PassQueued,
+        p2Shot: state.p2ShotQueued,
+      };
+      state.passQueued = false;
+      state.throughQueued = false;
+      state.tackleQueued = false;
+      state.switchQueued = false;
+      state.shotReleasePower = null;
+      state.p2PassQueued = false;
+      state.p2ShotQueued = false;
+      return actions;
     },
   };
 }
